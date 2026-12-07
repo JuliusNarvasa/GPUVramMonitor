@@ -15,6 +15,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     // Win32 API — reliably brings window to front (bypasses focus-stealing prevention)
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    // Win32 API — clears WS_MINIMIZED on the native level (WPF's WindowState setter
+    // does not repaint a window that was hidden while minimized)
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    private const int SW_RESTORE = 9;
     private readonly DispatcherTimer _timer;
     private bool _isPaused;
     private bool _isRefreshing;
@@ -98,6 +104,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         // Tray icon click
         TrayIcon.TrayMouseDoubleClick += TrayIcon_DoubleClick;
 
+        // Skip data fetches while the window is hidden (e.g. minimized to tray)
+        IsVisibleChanged += MainWindow_IsVisibleChanged;
+
         // Auto-refresh timer
         _timer = new DispatcherTimer();
         _timer.Tick += TimerTick;
@@ -116,12 +125,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ShowWindow()
     {
-        Show();
+        // Reset WindowState BEFORE Show(): if the window was hidden while minimized
+        // (close-to-tray), Show() alone leaves the HWND visible-but-minimized — the
+        // taskbar button appears but nothing paints until a taskbar click restores it.
         WindowState = WindowState.Normal;
+        Show();
+        Activate();
 
-        // Win32 SetForegroundWindow reliably bypasses focus-stealing prevention,
-        // while WPF's Show()/WindowState handle the rendering correctly.
+        // Belt-and-braces: SW_RESTORE clears WS_MINIMIZED at the native level even if
+        // WPF skipped it, then SetForegroundWindow bypasses focus-stealing prevention.
         var hWnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        ShowWindow(hWnd, SW_RESTORE);
         SetForegroundWindow(hWnd);
     }
 
@@ -159,7 +173,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             e.Cancel = true;
             Hide();
-            WindowState = WindowState.Minimized;
             return;
         }
 
@@ -197,12 +210,21 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private async void TimerTick(object? sender, EventArgs e)
     {
+        if (!IsVisible) return;
         await RefreshDataAsync();
     }
 
     private void TriggerRefresh()
     {
+        if (!IsVisible) return;
         _ = RefreshDataAsync();
+    }
+
+    // Refresh immediately when restored from tray so the view is never stale.
+    private void MainWindow_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (IsVisible && !_isPaused)
+            TriggerRefresh();
     }
 
     private async Task RefreshDataAsync()
